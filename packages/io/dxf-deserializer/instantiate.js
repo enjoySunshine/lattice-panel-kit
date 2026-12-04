@@ -263,6 +263,111 @@ const instantiatePoints = (pptxs, pptys, pptzs) => {
 }
 
 //
+// Instantiate the facets of the POLYLINE poly-mesh as a set of polygons.
+//
+// DXF POLYLINE entities can contain a mesh defined by a MxN set of vertices.
+// The mesh is defined in terms of a matrix of M and N vertices, like a grid consisting of columns and rows.
+// M and N specify the column and row position, respectively, of any given vertex.
+// The mesh is constructed row by row; M rows which contain N vertexes.
+//
+const instantiateFacets = (meshM, meshN, parts, color, options) => {
+  const getVector = (x, y) => {
+    const n = (((x - 1) * meshN) + (y - 1))
+    const part = parts[n]
+    return part.vec
+  }
+
+  const facets = []
+
+  // sanity check
+  const fcount = meshM * meshN
+  if (fcount !== parts.length) {
+    return facets
+  }
+  if (meshM < 2 | meshN < 2) {
+    return facets
+  }
+  // instantiate VALID polygons
+  let i = 1
+  while (i < meshM) {
+    let j = 1
+    while (j < meshN) {
+      const v0 = getVector(i, j)
+      const v1 = getVector(i + 1, j)
+      const v2 = getVector(i + 1, j + 1)
+      const v3 = getVector(i, j + 1) // CCW vectors
+      let facet = [v0, v1, v2, v3]
+      if (options.dxf.angdir === 1) {
+        facet = facet.reverse()
+      }
+      const polygon = geometries.poly3.create(facet)
+      const plane = geometries.poly3.plane(polygon)
+      if (Number.isFinite(plane[3])) {
+        if (color) polygon.color = color
+        facets.push(polygon)
+      }
+      j++
+    }
+    i++
+  }
+  return facets
+}
+
+//
+// Instantiate the faces of the POLYLINE face-mesh as a set of polygons.
+//
+// DXF POLYLINE entities can contain a face mesh defined by a series of vertices.
+// The first part of the series are the (meshM) vertices.
+// The second part of the series are the (meshN) faces.
+// Each face of the mesh is defined by the indexes provided by the face (group codes 71-74).
+// The first zero(0) index marks the end of the vertices.
+// Negative indexes indicate invisible edges (not implemented).
+//
+const instantiatePolyFaces = (meshM, meshN, parts, color, options) => {
+  const faces = []
+
+  // sanity check
+  if ((meshM + meshN) !== parts.length) {
+    return faces
+  }
+  // conversion
+  let i = meshM // skip to the faces
+  while (i < parts.length) {
+    let part = parts[i]
+    const indexes = [Math.abs(part.fvia), Math.abs(part.fvib), Math.abs(part.fvic), Math.abs(part.fvid)]
+    let vertices = []
+    if (indexes[0] > 0) {
+      part = parts[indexes[0] - 1]
+      vertices.push(part.vec)
+      if (indexes[1] > 0) {
+        part = parts[indexes[1] - 1]
+        vertices.push(part.vec)
+        if (indexes[2] > 0) {
+          part = parts[indexes[2] - 1]
+          vertices.push(part.vec)
+          if (indexes[3] > 0) {
+            part = parts[indexes[3] - 1]
+            vertices.push(part.vec)
+          }
+        }
+      }
+    }
+    // only use valid face definitions
+    if (vertices.length > 2) {
+      // reverse the order of vertices if necessary
+      if (options.dxf.angdir === 1) {
+        vertices = vertices.reverse()
+      }
+      const polygon = geometries.poly3.create(vertices)
+      if (color) polygon.color = color
+      faces.push(polygon)
+    }
+    i++
+  }
+  return faces
+}
+
+//
 // instantiate the given object (mesh) into a 3D geometry
 //
 // Note: See Face-Vertex meshes on Wikipedia
@@ -334,11 +439,17 @@ const getPolyType = (obj) => {
   } else
   if ((flags & d3mesh) === d3mesh) {
     ptype = geometries.geom3.create()
+    ptype.polyKind = '3dpolymesh'
+    ptype.fvia = obj.fvia
+    ptype.fvib = obj.fvib
     ptype.closedM = ((flags & closedM) === closedM)
     ptype.closedN = ((flags & closedN) === closedN)
   } else
   if ((flags & d3face) === d3face) {
     ptype = geometries.geom3.create()
+    ptype.polyKind = '3dpolyfaces'
+    ptype.fvia = obj.fvia
+    ptype.fvib = obj.fvib
     ptype.closedM = ((flags & closedM) === closedM)
     ptype.closedN = ((flags & closedN) === closedN)
   } else {
@@ -352,7 +463,7 @@ const getPolyType = (obj) => {
 //
 // complete a complex object from the given base object and parts
 // - a series of 3dfaces => polygons => 3D geometry
-// - a series of vertex => vectors => 2D geometry
+// - a series of vertex => vectors => 2D path, or POLYLINE mesh/faces => 3D polygons
 //
 const completeCurrent = (objects, baseobj, polygons, vectors, options) => {
   if (geometries.path2.isA(baseobj)) {
@@ -363,9 +474,23 @@ const completeCurrent = (objects, baseobj, polygons, vectors, options) => {
   }
   if (geometries.geom3.isA(baseobj)) {
     // console.log('##### completing 3D geometry')
-    // FIXME add color support
-    objects.push(geometries.geom3.create(polygons))
+    if (baseobj.polyKind === '3dpolymesh') {
+      // POLYLINE polygon mesh: MxN vertex grid => (M-1)x(N-1) facets
+      const facets = instantiateFacets(baseobj.fvia, baseobj.fvib, vectors, baseobj.polyColor, options)
+      objects.push(geometries.geom3.create(facets))
+    } else if (baseobj.polyKind === '3dpolyfaces') {
+      // POLYLINE polyface mesh: first fvia vertices, then fvib face index records
+      const faces = instantiatePolyFaces(baseobj.fvia, baseobj.fvib, vectors, baseobj.polyColor, options)
+      objects.push(geometries.geom3.create(faces))
+    } else {
+      // FIXME add color support
+      // copy the accumulated polygons because the accumulator is reset below
+      objects.push(geometries.geom3.create(polygons.slice()))
+    }
   }
+  // the accumulators held the parts of the object just completed; reset for the next entity
+  polygons.length = 0
+  vectors.length = 0
   return null
 }
 
@@ -444,6 +569,10 @@ const instantiateAsciiDxf = (reader, options) => {
         if (current === null) {
           // console.log('##### start of polyline')
           current = getPolyType(obj)
+          if (geometries.geom3.isA(current) && current.polyKind) {
+            const cn = getColorNumber(obj, layers)
+            current.polyColor = getColor(cn, options.colorindex)
+          }
         }
         break
       case 'vertex':
